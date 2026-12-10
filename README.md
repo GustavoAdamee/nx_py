@@ -12,7 +12,6 @@ capstone thesis (TCC) in Computer Engineering at UTFPR, Campus Curitiba.
 | [`livebook_files/`](livebook_files/) | Verification scripts and the demo notebook (below) |
 | [`livebook_files/results/`](livebook_files/results/) | Data measured for the thesis |
 | [`tcc/`](tcc/) | The thesis (PDF, in Portuguese) and the defense slides |
-| [`docs/research/`](docs/research/) | Research notes (in Portuguese) |
 
 ## The thesis
 
