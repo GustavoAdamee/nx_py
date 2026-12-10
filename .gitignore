@@ -9,11 +9,11 @@ zero_copy_nif/
 CLAUDE.md
 .rtk/
 
-# Everything under docs/ is local except the research notes. The advisor
-# feedback log stays local — it is working notes, not a result.
-docs/*
-!docs/research/
-docs/research/next-steps-advisor-feedback.md
+# Research notes and working docs stay local.
+docs/
+
+# Demo walkthrough for the defense — personal notes.
+livebook_files/roteiro_demo_imagens.md
 
 # Thesis prose drafts — kept locally, written from this code as reference.
 TCC 1 - Resultados preliminares.md

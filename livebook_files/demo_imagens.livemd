@@ -1,0 +1,180 @@
+# nx_py — Editando imagens com Elixir + Python
+
+```elixir
+Mix.install([
+  {:nx_py, path: Path.join([__DIR__, "..", "nx_py"])},
+  {:nx, github: "elixir-nx/nx", sparse: "nx", override: true, ref: "4c741d35"},
+  {:exla, github: "elixir-nx/nx", sparse: "exla", override: true, ref: "4c741d35"},
+  {:pythonx, "~> 0.4.7"},
+  {:kino, "~> 0.14"}
+])
+
+# NumPy e ml-dtypes vêm com o nx_py;
+NxPy.init_python(extra_deps: ["scikit-image==0.25.2"])
+```
+
+## Preparação
+
+O Elixir não tem uma biblioteca de processamento de imagens como o
+scikit-image do Python.
+
+Com o **nx_py**, uma imagem guardada como tensor Nx
+vai para o Python, é processada lá e volta, sem conversão manual.
+
+```mermaid
+flowchart LR
+  E["Elixir<br/>imagem como tensor Nx"] -- "nx_py" --> P["Python<br/>scikit-image"]
+  P -- "nx_py" --> E2["Elixir<br/>mostra o resultado"]
+```
+
+### Onde o nx_py aparece
+
+|                                        | O que o nx_py faz                                                                            |
+| -------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `NxPy.init_python/1`                   | Prepara o Python com NumPy e o pacote `nx_py`, mais o que você pedir (aqui, o scikit-image) |
+| Tensor em `Pythonx.eval`               | Um tensor Nx entra no Python **como um valor qualquer**; lá, `.array` é um array NumPy     |
+| `NxTensor(...)` + `NxPy.from_python/2` | Um array NumPy volta para o Elixir como tensor Nx                                            |
+| Tensor no `EXLA.Backend`               | O Python acessa a **mesma memória** do tensor, sem cópia                                   |
+
+Uma imagem colorida é um tensor `u8` com forma `{altura, largura, 3}`.
+Aqui ela é gerada no próprio Elixir: um gradiente de cores com um círculo
+no meio.
+
+```elixir
+defmodule Demo do
+  def imagem_sintetica do
+    {h, w} = {320, 480}
+    y = Nx.iota({h, w}, axis: 0)
+    x = Nx.iota({h, w}, axis: 1)
+    r = Nx.divide(Nx.multiply(x, 255), w)
+    g = Nx.divide(Nx.multiply(y, 255), h)
+    dist = Nx.add(Nx.pow(Nx.subtract(x, w / 2), 2), Nx.pow(Nx.subtract(y, h / 2), 2))
+    b = Nx.select(Nx.less(dist, 100 * 100), 255, 60)
+
+    Nx.stack([r, g, b], axis: 2) |> Nx.as_type(:u8)
+  end
+
+  def mostrar(tensor), do: Kino.Image.new(tensor)
+
+  def lado_a_lado(pares) do
+    pares
+    |> Enum.map(fn {titulo, tensor} ->
+      Kino.Layout.grid([Kino.Markdown.new("**#{titulo}**"), mostrar(tensor)])
+    end)
+    |> Kino.Layout.grid(columns: length(pares))
+  end
+end
+
+imagem = Demo.imagem_sintetica()
+Demo.mostrar(imagem)
+```
+
+## Parte 1 —> Elixir usando o scikit-image, via nx_py
+
+A imagem nasce no Elixir, vai para o Python **como qualquer outro valor** e
+é processada pelo scikit-image. Os dois lados da travessia são do nx_py:
+
+```elixir
+operacao =
+  Kino.Input.select("Operação do scikit-image",
+    bordas: "Detecção de bordas (Sobel)",
+    desfoque: "Desfoque gaussiano",
+    cartoon: "Efeito cartoon (segmentação SLIC)"
+  )
+```
+
+```elixir
+{resultado, _} =
+  Pythonx.eval(
+    """
+    import numpy as np
+    from skimage import color, filters, segmentation, util
+    from nx_py import NxTensor
+
+    arr = img.array                       # nx_py: o tensor visto como NumPy
+    op = operacao.decode()
+
+    if op == "bordas":
+        bordas = filters.sobel(color.rgb2gray(arr))
+        bordas = bordas / bordas.max()
+        saida = np.stack([bordas] * 3, axis=-1)
+    elif op == "desfoque":
+        saida = filters.gaussian(arr, sigma=4, channel_axis=-1)
+    else:
+        segmentos = segmentation.slic(arr, n_segments=150, compactness=20, start_label=1)
+        saida = color.label2rgb(segmentos, arr, kind="avg", bg_label=0) / 255
+
+    NxTensor(util.img_as_ubyte(np.clip(saida, 0, 1)))   # nx_py: prepara a volta
+    """,
+    # nx_py: o tensor `imagem` entra no Python como um valor qualquer
+    %{"img" => imagem, "operacao" => Atom.to_string(Kino.Input.read(operacao))}
+  )
+
+# nx_py: o array NumPy vira tensor Nx de novo
+processada = NxPy.from_python(resultado)
+
+Demo.lado_a_lado([{"Elixir (original)", imagem}, {"Depois do Python", processada}])
+```
+
+### E se não existisse o nx_py?
+
+Sem o nx_py, o Pythonx não aceita um tensor Nx:
+
+```
+** (Protocol.UndefinedError) protocol Pythonx.Encoder not implemented for type
+Nx.Tensor (a struct). This protocol is implemented for the following type(s):
+Atom, BitString, Float, Integer, List, Map, MapSet, PID, Pythonx.Object, Tuple
+```
+
+## Parte 2 -> O ganho em memória
+
+Um tensor grande é enviado ao Python pelos dois caminhos do nx_py. A coluna mostra
+quanto a memória do processo (RSS, medida pelo sistema operacional) cresceu.
+
+O valor do caminho com cópia varia entre execuções, porque o alocador pode
+reaproveitar memória liberada antes; o caminho sem cópia fica sempre perto de
+zero.
+
+```elixir
+defmodule Memoria do
+  def rss_mb do
+    :erlang.garbage_collect()
+    Pythonx.eval("import gc; gc.collect()", %{})
+    {saida, 0} = System.cmd("ps", ["-o", "rss=", "-p", System.pid()])
+    String.to_integer(String.trim(saida)) / 1024
+  end
+
+  def medir(tensor) do
+    antes = rss_mb()
+    objeto = NxPy.to_python(tensor)
+    depois = rss_mb()
+    {depois - antes, objeto}
+  end
+end
+
+tamanho_mb = 500
+n = tamanho_mb * 1024 * 1024
+
+grande_exla = Nx.broadcast(Nx.tensor(7, type: :u8, backend: {EXLA.Backend, client: :host}), {n})
+grande_binario = Nx.backend_copy(grande_exla, Nx.BinaryBackend)
+
+{cresc_binario, obj_binario} = Memoria.medir(grande_binario)
+{cresc_exla, obj_exla} = Memoria.medir(grande_exla)
+
+barra = fn mb -> String.duplicate("█", max(round(mb / 16), 0)) end
+
+Kino.Markdown.new("""
+Tensor de **#{tamanho_mb} MB** enviado ao Python:
+
+| Caminho | Crescimento da memória | |
+|---|---:|---|
+| Com cópia (`Nx.BinaryBackend`) | #{round(cresc_binario)} MB | #{barra.(cresc_binario)} |
+| Sem cópia (`EXLA.Backend`) | #{round(cresc_exla)} MB | #{barra.(cresc_exla)} |
+""")
+```
+
+```elixir
+# Mantém os tensores vivos enquanto os objetos Python que apontam para eles existirem.
+_ = {grande_exla, grande_binario, obj_binario, obj_exla}
+:ok
+```
