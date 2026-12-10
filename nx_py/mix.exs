@@ -27,7 +27,10 @@ defmodule NxPy.MixProject do
     [
       {:nx, github: "elixir-nx/nx", sparse: "nx", override: true, ref: "4c741d35"},
       {:exla, github: "elixir-nx/nx", sparse: "exla", ref: "4c741d35"},
-      {:pythonx, "~> 0.4.7"}
+      {:pythonx, "~> 0.4.7"},
+      # EXLA at the pinned ref only declares `fine ~> 0.1`, and newer fine releases
+      # no longer compile with it. Pinning here keeps fresh installs building.
+      {:fine, "0.1.6", runtime: false}
     ]
   end
 end

@@ -104,20 +104,25 @@ Sub-byte integers (`{:s, 2}`, `{:s, 4}`, `{:u, 2}`, `{:u, 4}`) are widened to 8-
 
 ## Installation
 
-`nx_py` is not published yet.
+`nx_py` is not published yet. Install it from GitHub, with Nx and EXLA at the same commit:
 
 ```elixir
 def deps do
   [
-    {:nx, github: "elixir-nx/nx", sparse: "nx", override: true},
-    {:exla, github: "elixir-nx/nx", sparse: "exla"},
-    {:pythonx, "~> 0.4.7"},
-    {:nx_py, path: "../nx_py"}
+    {:nx_py, github: "GustavoAdamee/nx_py", sparse: "nx_py"},
+    {:nx, github: "elixir-nx/nx", sparse: "nx", override: true, ref: "4c741d35"},
+    {:exla, github: "elixir-nx/nx", sparse: "exla", override: true, ref: "4c741d35"},
+    {:pythonx, "~> 0.4.7"}
   ]
 end
 ```
 
-Requires Elixir 1.17+ and a working `uv`/Python installation visible to Pythonx.
+The same list works in `Mix.install/1` (Livebook or `.exs` scripts). From a local checkout,
+use `{:nx_py, path: "path/to/nx_py"}` instead.
+
+Requires Elixir 1.17+. There is no manual Python setup: `NxPy.init_python/1` uses Pythonx
+(and `uv`) to create the interpreter environment and install NumPy, `ml-dtypes`, the bundled
+`nx_py` package and any `extra_deps:` you pass.
 
 ## Development
 
