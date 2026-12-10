@@ -1,0 +1,530 @@
+# nx_py -> Monitorando motores com Elixir + Python
+
+```elixir
+Mix.install([
+  {:nx_py, path: Path.join([__DIR__, "..", "nx_py"])},
+  {:nx, github: "elixir-nx/nx", sparse: "nx", override: true, ref: "4c741d35"},
+  {:exla, github: "elixir-nx/nx", sparse: "exla", override: true, ref: "4c741d35"},
+  {:pythonx, "~> 0.4.7"},
+  {:kino, "~> 0.14"},
+  {:kino_vega_lite, "~> 0.1"}
+])
+
+# NumPy e ml-dtypes vêm com o nx_py; o scikit-learn é o modelo de ML da demo.
+NxPy.init_python(extra_deps: ["scikit-learn==1.6.1"])
+
+alias VegaLite, as: Vl
+```
+
+## A ideia
+
+Uma fábrica com 12 motores, cada um com um sensor de vibração.
+O objetivo é descobrir **quais motores estão com defeito**.
+
+```mermaid
+flowchart LR
+  S["12 sensores<br/>(processos Elixir)"] --> N["Nx calcula<br/>atributos"]
+  N -- "nx_py<br/>(sem cópia)" --> P["Python<br/>scikit-learn"]
+  P -- "nx_py<br/>(sem cópia)" --> E["Elixir decide<br/>e alerta"]
+```
+
+* **Elixir** faz o que faz bem: muitos processos concorrentes e tolerância a falhas.
+* **Python** entra com o que tem de melhor: bibliotecas maduras de *machine learning*.
+* **nx_py** liga os dois: o tensor passa de um lado para o outro sem ser copiado.
+
+### Onde o nx_py aparece
+
+|                          | O que o nx_py faz                                                                            |
+| ------------------------ | -------------------------------------------------------------------------------------------- |
+| `NxPy.init_python/1`     | Prepara o Python com NumPy e o pacote `nx_py`, mais o que você pedir (aqui, o scikit-learn) |
+| Tensor em `Pythonx.eval` | Um tensor Nx entra no Python **como um valor qualquer**; lá, `.array` é um array NumPy     |
+| `.array[:] = ...`        | O Python escreve **direto na memória** de um tensor criado no Elixir                        |
+
+Sem o nx_py, o `Pythonx.eval` não aceita um tensor Nx: seria preciso converter
+os dados à mão nos dois sentidos (seções 2 e 6).
+
+## 1. Os sensores (Elixir)
+
+Cada sensor é um **processo** independente. Um supervisor cuida deles:
+se um sensor travar, ele é recriado automaticamente.
+
+```elixir
+defmodule Sensor do
+  use GenServer
+
+  @amostras 256
+
+  def start_link({id, estado}), do: GenServer.start_link(__MODULE__, estado, name: nome(id))
+
+  def child_spec({id, estado}),
+    do: %{id: {:sensor, id}, start: {__MODULE__, :start_link, [{id, estado}]}}
+
+  def nome(id), do: :"sensor_#{id}"
+  def danificar(id), do: GenServer.cast(nome(id), :danificar)
+
+  # Se o sensor estiver reiniciando, tenta de novo logo em seguida.
+  def ler(id) do
+    GenServer.call(nome(id), :ler)
+  catch
+    :exit, _ ->
+      Process.sleep(20)
+      ler(id)
+  end
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call(:ler, _from, estado), do: {:reply, janela(estado), estado}
+
+  @impl true
+  def handle_cast(:danificar, _estado), do: {:noreply, :defeito}
+
+  # Vibração de um motor: uma onda com ruído.
+  # Com defeito, aparecem impactos periódicos (como um rolamento gasto).
+  def janela(estado) do
+    fase = :rand.uniform() * 2 * :math.pi()
+    desloc = :rand.uniform(40)
+
+    for i <- 0..(@amostras - 1) do
+      onda = :math.sin(2 * :math.pi() * i / 32 + fase) + :rand.normal() * 0.15
+
+      if estado == :defeito and rem(i + desloc, 40) == 0,
+        do: onda + 3.0 + :rand.uniform(),
+        else: onda
+    end
+  end
+end
+
+defmodule Fabrica do
+  use Supervisor
+
+  @motores 1..12
+  @com_defeito [4, 9]
+
+  def start_link(_), do: Supervisor.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  @impl true
+  def init(:ok) do
+    filhos =
+      for id <- @motores,
+          do: {Sensor, {id, if(id in @com_defeito, do: :defeito, else: :normal)}}
+
+    Supervisor.init(filhos, strategy: :one_for_one, max_restarts: 1_000, max_seconds: 1)
+  end
+
+  def motores, do: Enum.to_list(@motores)
+  def pid(id), do: Process.whereis(Sensor.nome(id))
+
+  # Lê todos os sensores ao mesmo tempo, um processo por sensor.
+  def ler_todos do
+    motores()
+    |> Task.async_stream(&Sensor.ler/1)
+    |> Enum.map(fn {:ok, janela} -> janela end)
+  end
+end
+
+Kino.start_child(Fabrica)
+
+Kino.Markdown.new(
+  "| Motor | Processo |\n|---|---|\n" <>
+    Enum.map_join(Fabrica.motores(), "\n", &"| #{&1} | `#{inspect(Fabrica.pid(&1))}` |")
+)
+```
+
+Lendo os sensores e transformando as leituras num tensor Nx (uma linha por motor):
+
+```elixir
+backend = {EXLA.Backend, client: :host}
+
+leituras = Fabrica.ler_todos() |> Nx.tensor(type: :f32, backend: backend)
+```
+
+```elixir
+dados =
+  for {id, rotulo} <- [{1, "Motor 1"}, {4, "Motor 4"}],
+      {valor, t} <- Enum.with_index(Nx.to_flat_list(leituras[id - 1])),
+      do: %{"amostra" => t, "vibração" => valor, "motor" => rotulo}
+
+Vl.new(width: 650, height: 130, title: "Vibração medida")
+|> Vl.data_from_values(dados)
+|> Vl.mark(:line)
+|> Vl.encode_field(:x, "amostra", type: :quantitative)
+|> Vl.encode_field(:y, "vibração", type: :quantitative)
+|> Vl.encode_field(:row, "motor", type: :nominal, title: nil)
+|> Vl.encode_field(:color, "motor", type: :nominal, legend: nil)
+```
+
+Os picos do motor 4 são o sinal de um defeito. Com 2 motores é fácil ver
+no olho; com milhares, não.
+
+## 2. Resumindo cada sinal (Nx, no Elixir)
+
+O Nx reduz as 256 amostras de cada motor a 3 números:
+
+* **RMS**: a energia média da vibração;
+* **Pico**: o maior valor;
+* **Curtose**: o quanto o sinal tem picos isolados.
+
+```elixir
+defmodule Atributos do
+  # {motores, amostras} -> {motores, 3}
+  def calcular(x) do
+    media = Nx.mean(x, axes: [1], keep_axes: true)
+    centrado = Nx.subtract(x, media)
+    variancia = Nx.mean(Nx.pow(centrado, 2), axes: [1])
+
+    rms = Nx.sqrt(Nx.mean(Nx.pow(x, 2), axes: [1]))
+    pico = Nx.reduce_max(Nx.abs(x), axes: [1])
+    curtose = Nx.divide(Nx.mean(Nx.pow(centrado, 4), axes: [1]), Nx.pow(variancia, 2))
+
+    Nx.stack([rms, pico, curtose], axis: 1)
+  end
+end
+
+atributos = Atributos.calcular(leituras)
+```
+
+### O nx_py em ação: como o Python vê esse tensor
+
+O nx_py quase não aparece no código, e é de propósito: ele faz a fronteira
+entre as linguagens desaparecer. Para vê-lo, basta perguntar ao Python o que
+chegou do outro lado:
+
+```elixir
+{info, _} =
+  Pythonx.eval(
+    """
+    (type(t).__name__, type(t.array).__name__, str(t.array.dtype), t.array.shape)
+    """,
+    %{"t" => atributos}
+  )
+
+{classe, tipo_array, dtype, forma} = Pythonx.decode(info)
+
+Kino.Markdown.new("""
+| No Python | Valor |
+|---|---|
+| Objeto recebido | `#{classe}` (classe do nx_py) |
+| `t.array` | `#{tipo_array}` do NumPy |
+| Tipo dos dados | `#{dtype}` |
+| Forma | `#{inspect(forma)}` |
+""")
+```
+
+O tensor chega como um `NxTensor`, que embrulha um `ndarray` com o mesmo tipo
+e a mesma forma do tensor Nx. Quem faz essa conversão é o nx_py, que
+implementa o protocolo `Pythonx.Encoder` para `Nx.Tensor`.
+
+**E sem o nx_py?** O Pythonx não sabe o que é um tensor Nx, e a mesma
+chamada falha:
+
+```
+** (Protocol.UndefinedError) protocol Pythonx.Encoder not implemented for type
+Nx.Tensor (a struct). This protocol is implemented for the following type(s):
+Atom, BitString, Float, Integer, List, Map, MapSet, PID, Pythonx.Object, Tuple
+```
+
+## 3. O modelo de machine learning (Python, via nx_py)
+
+Um **Isolation Forest** do scikit-learn aprende como é um motor saudável
+a partir de um histórico de 500 medições normais.
+
+Aqui entra o **nx_py**: o tensor Nx `historico` é passado ao Python como um
+valor qualquer, e `historico.array` já é um array NumPy que aponta para a
+mesma memória do tensor, sem cópia.
+
+```elixir
+historico =
+  Enum.map(1..500, fn _ -> Sensor.janela(:normal) end)
+  |> Nx.tensor(type: :f32, backend: backend)
+  |> Atributos.calcular()
+
+{modelo, _} =
+  Pythonx.eval(
+    """
+    from sklearn.ensemble import IsolationForest
+
+    modelo = IsolationForest(n_estimators=200, contamination=0.001, random_state=0)
+    modelo.fit(historico.array)   # historico.array: o tensor Nx visto como NumPy
+    modelo
+    """,
+    %{"historico" => historico}   # o nx_py converte o tensor, sem cópia
+  )
+
+modelo
+```
+
+Agora o modelo avalia os 12 motores. O Elixir reserva o espaço da resposta
+(o tensor `pontuacao`) e, graças ao nx_py, o Python **escreve a pontuação
+direto nessa memória**: não há resultado para converter na volta.
+Quanto menor a pontuação, mais estranho o motor; abaixo de **−0,05** é anomalia.
+
+```elixir
+defmodule Detector do
+  def avaliar(modelo, atributos, backend) do
+    {n, _} = Nx.shape(atributos)
+    pontuacao = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: backend), {n})
+
+    # nx_py: os dois tensores entram no Python sem cópia; o Python preenche `saida`.
+    Pythonx.eval(
+      """
+      saida.array[:] = modelo.decision_function(atributos.array)
+      None
+      """,
+      %{"modelo" => modelo, "atributos" => atributos, "saida" => pontuacao}
+    )
+
+    pontuacao
+  end
+end
+
+pontuacao = Detector.avaliar(modelo, atributos, backend)
+```
+
+## 4. De volta ao Elixir: decidir e alertar
+
+```elixir
+defmodule Painel do
+  @limiar -0.05
+
+  def tabela(atributos, pontuacao) do
+    linhas =
+      Enum.zip([Fabrica.motores(), Nx.to_list(atributos), Nx.to_flat_list(pontuacao)])
+      |> Enum.map_join("\n", fn {id, [_rms, pico, curtose], nota} ->
+        estado = if nota < @limiar, do: "🔴 **Anomalia**", else: "🟢 Normal"
+
+        "| #{id} | #{estado} | #{fmt(nota)} | #{fmt(pico)} | #{fmt(curtose)} | `#{inspect(Fabrica.pid(id))}` |"
+      end)
+
+    """
+    | Motor | Estado | Pontuação | Pico | Curtose | Processo |
+    |---|---|---:|---:|---:|---|
+    #{linhas}
+    """
+  end
+
+  def alertas(pontuacao) do
+    Fabrica.motores()
+    |> Enum.zip(Nx.to_flat_list(pontuacao))
+    |> Enum.filter(fn {_id, nota} -> nota < @limiar end)
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp fmt(x), do: :erlang.float_to_binary(x, decimals: 2)
+end
+
+case Painel.alertas(pontuacao) do
+  [] -> Kino.Markdown.new("✅ Nenhum motor com defeito.")
+  ids -> Kino.Markdown.new("🚨 **Enviar equipe de manutenção para os motores #{Enum.join(ids, ", ")}**")
+end
+|> then(&Kino.Layout.grid([&1, Kino.Markdown.new(Painel.tabela(atributos, pontuacao))]))
+```
+
+O que o modelo "viu": em cinza, o histórico de motores saudáveis; em cores,
+os motores de agora.
+
+```elixir
+pontos_historico =
+  for [_rms, pico, curtose] <- Nx.to_list(historico),
+      do: %{"pico" => pico, "curtose" => curtose, "grupo" => "histórico (normal)"}
+
+pontos_agora =
+  for {id, [_rms, pico, curtose], nota} <-
+        Enum.zip([Fabrica.motores(), Nx.to_list(atributos), Nx.to_flat_list(pontuacao)]),
+      do: %{
+        "pico" => pico,
+        "curtose" => curtose,
+        "grupo" => if(nota < -0.05, do: "agora: anomalia", else: "agora: normal"),
+        "motor" => "Motor #{id}"
+      }
+
+Vl.new(width: 500, height: 320, title: "Cada ponto é uma medição")
+|> Vl.data_from_values(pontos_historico ++ pontos_agora)
+|> Vl.mark(:point, filled: true, size: 80)
+|> Vl.encode_field(:x, "pico", type: :quantitative)
+|> Vl.encode_field(:y, "curtose", type: :quantitative)
+|> Vl.encode_field(:color, "grupo",
+  type: :nominal,
+  scale: [
+    domain: ["histórico (normal)", "agora: normal", "agora: anomalia"],
+    range: ["#bbbbbb", "#2ca02c", "#d62728"]
+  ]
+)
+|> Vl.encode_field(:tooltip, "motor", type: :nominal)
+```
+
+## 5. Painel ao vivo
+
+O pipeline inteiro roda a cada segundo. Durante a execução:
+
+* **Danificar motor 6**: o motor passa a vibrar com defeito; o modelo deve detectá-lo.
+* **Derrubar sensor 1**: o processo do sensor morre; o supervisor recria
+  (o número do processo muda) e o painel continua funcionando.
+
+```elixir
+painel = Kino.Frame.new()
+danificar = Kino.Control.button("🔧 Danificar motor 6")
+derrubar = Kino.Control.button("💥 Derrubar sensor 1")
+
+Kino.listen(danificar, fn _ -> Sensor.danificar(6) end)
+Kino.listen(derrubar, fn _ -> Process.exit(Fabrica.pid(1), :kill) end)
+
+Kino.Layout.grid([Kino.Layout.grid([danificar, derrubar], columns: 2), painel])
+```
+
+```elixir
+for rodada <- 1..60 do
+  atributos = Fabrica.ler_todos() |> Nx.tensor(type: :f32, backend: backend) |> Atributos.calcular()
+  pontuacao = Detector.avaliar(modelo, atributos, backend)
+
+  alerta =
+    case Painel.alertas(pontuacao) do
+      [] -> "✅ Nenhum motor com defeito."
+      ids -> "🚨 **Anomalia nos motores #{Enum.join(ids, ", ")}**"
+    end
+
+  Kino.Frame.render(
+    painel,
+    Kino.Markdown.new("**Rodada #{rodada}** · #{alerta}\n\n" <> Painel.tabela(atributos, pontuacao))
+  )
+
+  Process.sleep(1_000)
+end
+
+:ok
+```
+
+## 6. E se não existisse o nx_py?
+
+O pipeline acima nunca copia os dados: todas as travessias passam pelo nx_py.
+Esta seção é só uma comparação, com o código que seria preciso escrever sem ele.
+
+Sem o nx_py, o caminho é o de sempre entre duas linguagens: transformar o
+tensor em *bytes*, reconstruir o array no Python sabendo o tipo e a forma,
+transformar o resultado em *bytes* de novo e reconstruir o tensor no Elixir.
+
+```elixir
+defmodule DetectorSemNxPy do
+  def avaliar(modelo, atributos, backend) do
+    {n, m} = Nx.shape(atributos)
+
+    {resultado, _} =
+      Pythonx.eval(
+        """
+        import numpy as np
+        x = np.frombuffer(dados, dtype="float32").reshape(forma)
+        modelo.decision_function(x).astype("float32").tobytes()
+        """,
+        %{"modelo" => modelo, "dados" => Nx.to_binary(atributos), "forma" => {n, m}}
+      )
+
+    resultado |> Pythonx.decode() |> Nx.from_binary(:f32, backend: backend)
+  end
+end
+
+sem = DetectorSemNxPy.avaliar(modelo, atributos, backend)
+com = Detector.avaliar(modelo, atributos, backend)
+
+Kino.Markdown.new("""
+| | Sem nx_py | Com nx_py |
+|---|---|---|
+| Elixir → Python | `Nx.to_binary` + `np.frombuffer` + `reshape` | passa o tensor |
+| Python → Elixir | `tobytes` + `Pythonx.decode` + `Nx.from_binary` | escreve em `saida.array` |
+| Tipo e forma | repetidos à mão nos dois lados (`"float32"`, `forma`) | vêm do próprio tensor |
+| Cópias dos dados | na ida e na volta | nenhuma |
+| **Mesmo resultado?** | **#{Nx.all_close(sem, com) |> Nx.to_number() == 1}** | |
+""")
+```
+
+Com 12 motores a diferença é só de código: os atributos ocupam poucos *bytes*.
+Ela cresce quando o Python precisa dos **sinais brutos** de muitos motores, por
+exemplo para pré-processá-los. Abaixo, o Python normaliza cada janela de
+vibração (subtrai a média e divide pelo desvio padrão), com e sem nx_py:
+
+```elixir
+defmodule Escala do
+  @codigo_python "(x - x.mean(axis=1, keepdims=True)) / x.std(axis=1, keepdims=True)"
+
+  def sem_nx_py(sinais, backend) do
+    {n, m} = Nx.shape(sinais)
+
+    {r, _} =
+      Pythonx.eval(
+        """
+        import numpy as np
+        x = np.frombuffer(dados, dtype="float32").reshape(forma)
+        (#{@codigo_python}).astype("float32").tobytes()
+        """,
+        %{"dados" => Nx.to_binary(sinais), "forma" => {n, m}}
+      )
+
+    r |> Pythonx.decode() |> Nx.from_binary(:f32, backend: backend) |> Nx.reshape({n, m})
+  end
+
+  def com_nx_py(sinais, backend) do
+    saida = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: backend), Nx.shape(sinais))
+
+    Pythonx.eval(
+      """
+      x = sinais.array
+      saida.array[:] = #{@codigo_python}
+      None
+      """,
+      %{"sinais" => sinais, "saida" => saida}
+    )
+
+    saida
+  end
+
+  def ms(fun) do
+    fun.()
+    {us, _} = :timer.tc(fun)
+    us / 1000
+  end
+end
+
+linhas =
+  for n <- [12, 10_000, 100_000] do
+    sinais = Nx.iota({n, 256}, type: :f32, backend: backend) |> Nx.sin()
+    mb = n * 256 * 4 / 1_048_576
+    t_sem = Escala.ms(fn -> Escala.sem_nx_py(sinais, backend) end)
+    t_com = Escala.ms(fn -> Escala.com_nx_py(sinais, backend) end)
+
+    "| #{n} | #{:erlang.float_to_binary(mb, decimals: 1)} MB | " <>
+      "#{:erlang.float_to_binary(2 * mb, decimals: 1)} MB | #{round(t_sem)} ms | 0 MB | #{round(t_com)} ms |"
+  end
+
+Kino.Markdown.new("""
+| Motores | Sinais | Sem nx_py: cópias | Sem nx_py: tempo | Com nx_py: cópias | Com nx_py: tempo |
+|---:|---:|---:|---:|---:|---:|
+#{Enum.join(linhas, "\n")}
+""")
+```
+
+A coluna "cópias" conta o que vira *bytes* na ida e na volta; o tempo varia
+entre máquinas e execuções. O ganho principal é o código: com o nx_py, o
+tensor atravessa a fronteira como um valor comum, e o Python escreve no
+mesmo tensor que o Elixir usa.
+
+## Por baixo dos panos: a mesma memória nos dois lados
+
+O Python não recebeu uma cópia dos atributos: o endereço do array NumPy é o
+mesmo endereço do tensor no Elixir.
+
+```elixir
+{endereco_python, _} =
+  Pythonx.eval("atributos.array.ctypes.data", %{"atributos" => atributos})
+
+endereco_elixir = Nx.to_pointer(atributos, mode: :local).address
+endereco_python = Pythonx.decode(endereco_python)
+hex = &("0x" <> Integer.to_string(&1, 16))
+
+Kino.Markdown.new("""
+| | Endereço do tensor |
+|---|---|
+| Elixir (`Nx.to_pointer`) | `#{hex.(endereco_elixir)}` |
+| Python (`array.ctypes.data`) | `#{hex.(endereco_python)}` |
+| **Mesmo endereço?** | **#{endereco_elixir == endereco_python}** |
+""")
+```
